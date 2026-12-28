@@ -13,10 +13,10 @@ let requests = [], waiting = [], currentHooks;
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const album = { id: 'synthetic-album', title: 'Synthetic album', type: 'ep', status: 'draft', year: null, trackIds: ['synthetic-track'], assets: {}, assetState: {}, updatedAt: 'old-revision' };
 const albumBody = { ok: true, albums: [album], totals: { total: 1 } };
-const trackBody = { ok: true, tracks: [{ slug: 'synthetic-track', title: 'Synthetic track', status: 'draft', album: { id: album.id, title: album.title }, assets: {} }] };
+const trackBody = { ok: true, totals: { total: 1 }, tracks: [{ slug: 'synthetic-track', title: 'Synthetic track', status: 'draft', album: { id: album.id, title: album.title }, assets: {} }] };
 const endpoints = {
   albums: 'https://private.invalid/api/studio/albums?view=canonical',
-  tracks: 'https://private.invalid/api/studio/tracks',
+  tracks: 'https://private.invalid/api/studio/tracks?view=inventory',
   sonic: 'https://private.invalid/api/studio/analysis/sonictrace',
   publicTracks: 'https://public.invalid/tracks',
   visuals: 'https://public.invalid/albums',
