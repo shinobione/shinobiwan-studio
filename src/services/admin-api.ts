@@ -202,6 +202,9 @@ export interface AdminTrackSummary {
   updatedAt?: string | null;
   complete?: boolean;
   totalBytes?: number;
+  sequence?: number | null;
+  order?: number | null;
+  position?: number | null;
   assets?: Partial<Record<AdminAssetKind, AdminAssetState | null>>;
   quality?: AdminQuality | null;
 }
@@ -209,6 +212,10 @@ export interface AdminTrackSummary {
 export interface AdminTracksResponse {
   ok?: boolean;
   tracks?: AdminTrackSummary[];
+  legacyTracks?: unknown[];
+  albums?: unknown[];
+  albumTotals?: { total?: number; published?: number; draft?: number; archived?: number; trackRefs?: number };
+  catalogProjection?: { present?: boolean; valid?: boolean; schemaVersion?: number | null; generatedAt?: string | null; generationId?: string | null; count?: number | null } | null;
   totals?: {
     total?: number;
     published?: number;
@@ -439,12 +446,143 @@ export async function getAdminBridgeHealth(): Promise<AdminBridgeHealth> {
   return payload;
 }
 
-export async function getAdminTracks(): Promise<AdminTracksResponse> {
-  const payload = await fetchAdminJson<AdminTracksResponse>('/api/studio/tracks', 7000);
-  if (payload.ok === false || !Array.isArray(payload.tracks)) {
-    throw new AdminReadError('invalid-response', 'Track Manager returned an invalid Studio catalog response.');
+const ADMIN_TRACKS_PATH = '/api/studio/tracks';
+const ADMIN_TRACK_PAGE_SIZE = 4;
+const ADMIN_TRACK_READ_TIMEOUT_MS = 7000;
+
+interface AdminTracksInventory extends AdminTracksResponse {
+  slugs?: unknown;
+  revision?: unknown;
+}
+
+interface AdminTracksPage {
+  ok?: boolean;
+  requestedSlugs?: unknown;
+  tracks?: AdminTrackSummary[];
+  skippedSlugs?: unknown;
+  sequenceFallbackSlugs?: unknown;
+}
+
+function invalidTrackInventory(detail: string): never {
+  throw new AdminReadError('invalid-response', 'Track Manager returned an incomplete or invalid Studio catalog response: ' + detail + '. Retry private read.');
+}
+
+function validTrackSlug(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 512 && /^[a-z0-9][a-z0-9-]{0,119}(?:\/[a-z0-9][a-z0-9-]{0,119})*$/.test(value);
+}
+
+function uniqueSlugs(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || !value.every(validTrackSlug) || new Set(value).size !== value.length) invalidTrackInventory(label);
+  return value;
+}
+
+function sameSlugSet(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every(slug => right.includes(slug));
+}
+
+function inventoryIdentity(payload: AdminTracksInventory): { slugs: string[]; revision: string } {
+  if (!payload || payload.ok !== true || typeof payload.revision !== 'string' || !/^[0-9a-f]{64}$/.test(payload.revision)
+      || !Array.isArray(payload.legacyTracks) || !Array.isArray(payload.albums)
+      || !payload.albumTotals || typeof payload.albumTotals !== 'object'
+      || !payload.catalogProjection || typeof payload.catalogProjection !== 'object') invalidTrackInventory('inventory envelope');
+  return { slugs: uniqueSlugs(payload.slugs, 'inventory slugs'), revision: payload.revision };
+}
+
+function trackSlugs(tracks: AdminTrackSummary[] | undefined): string[] {
+  if (!Array.isArray(tracks) || tracks.some(track => !track || typeof track !== 'object' || typeof track.title !== 'string' || typeof track.status !== 'string')) invalidTrackInventory('track summaries');
+  return uniqueSlugs(tracks.map(track => track.slug), 'track summary slugs');
+}
+
+function trackTimestamp(track: AdminTrackSummary): number | null {
+  const date = (value: string | null | undefined) => {
+    const parsed = Date.parse(value || '');
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  return date(track.releaseDate) || date(track.createdAt) || date(track.updatedAt) || null;
+}
+
+function trackSequence(track: AdminTrackSummary, index: number): number {
+  for (const candidate of [track.sequence, track.order, track.position]) {
+    const value = Number(candidate);
+    if (Number.isFinite(value)) return value;
   }
-  return payload;
+  const match = String(track.slug || '').match(/(?:^|[-_])(\d+)$/);
+  return match ? Number(match[1]) : index;
+}
+
+function restoreTrackOrder(tracks: AdminTrackSummary[], fallbackSlugs: Set<string>): AdminTrackSummary[] {
+  // Reconstruct Track Manager's original pre-Feature11 order before assigning global
+  // fallback sequences; a page-local sequence is never treated as global evidence.
+  const manifestPath = (track: AdminTrackSummary) => track.slug + '/manifest.json';
+  const enriched = [...tracks]
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+      || String(a.title || '').localeCompare(String(b.title || ''))
+      || (manifestPath(a) < manifestPath(b) ? -1 : manifestPath(a) > manifestPath(b) ? 1 : 0))
+    .map((track, index) => fallbackSlugs.has(track.slug!) ? { ...track, sequence: index } : track);
+  return enriched.map((track, index) => ({ track, index })).sort((left, right) => {
+    const leftTime = trackTimestamp(left.track);
+    const rightTime = trackTimestamp(right.track);
+    if (leftTime !== null || rightTime !== null) {
+      if (leftTime === null) return 1;
+      if (rightTime === null) return -1;
+      if (leftTime !== rightTime) return rightTime - leftTime;
+    }
+    return trackSequence(right.track, right.index) - trackSequence(left.track, left.index)
+      || String(left.track.title || '').localeCompare(String(right.track.title || ''), 'fr', { numeric: true, sensitivity: 'base' });
+  }).map(entry => entry.track);
+}
+
+function trackTotals(tracks: AdminTrackSummary[]): NonNullable<AdminTracksResponse['totals']> {
+  const totals = { total: tracks.length, published: 0, draft: 0, archived: 0, incomplete: 0, bytes: 0 };
+  for (const track of tracks) {
+    if (track.status === 'published' || track.status === 'draft' || track.status === 'archived') totals[track.status]++;
+    if (!track.complete) totals.incomplete++;
+    totals.bytes += Number(track.totalBytes || 0);
+  }
+  return totals;
+}
+
+export async function getAdminTracks(): Promise<AdminTracksResponse> {
+  const inventoryPath = ADMIN_TRACKS_PATH + '?view=inventory';
+  const inventory = await fetchAdminJson<AdminTracksInventory>(inventoryPath, ADMIN_TRACK_READ_TIMEOUT_MS);
+  // Older backends ignore view=inventory and return their original complete
+  // unpaginated shape. Do not retry the expensive legacy route after any page error.
+  if (inventory && !Object.prototype.hasOwnProperty.call(inventory, 'slugs')) {
+    if (inventory.ok !== true) invalidTrackInventory('legacy response');
+    const slugs = trackSlugs(inventory.tracks);
+    if (inventory.totals?.total !== slugs.length) invalidTrackInventory('legacy total mismatch');
+    return inventory;
+  }
+  const initial = inventoryIdentity(inventory);
+  const tracks: AdminTrackSummary[] = [];
+  const fallbackSlugs = new Set<string>();
+  const seen = new Set<string>();
+  for (let offset = 0; offset < initial.slugs.length; offset += ADMIN_TRACK_PAGE_SIZE) {
+    const requested = initial.slugs.slice(offset, offset + ADMIN_TRACK_PAGE_SIZE);
+    const query = requested.map(slug => '&slug=' + encodeURIComponent(slug)).join('');
+    // Intentionally sequential: each Worker invocation performs full quality/lyrics inspection.
+    const page = await fetchAdminJson<AdminTracksPage>(ADMIN_TRACKS_PATH + '?view=page' + query, ADMIN_TRACK_READ_TIMEOUT_MS);
+    if (!page || page.ok !== true) invalidTrackInventory('page envelope');
+    const echoed = uniqueSlugs(page.requestedSlugs, 'page requested slugs');
+    const returned = trackSlugs(page.tracks);
+    if (page.tracks!.some(track => typeof track.complete !== 'boolean' || typeof track.totalBytes !== 'number' || !Number.isFinite(track.totalBytes) || track.totalBytes < 0)) invalidTrackInventory('page totals evidence');
+    const skipped = uniqueSlugs(page.skippedSlugs, 'page skipped slugs');
+    const fallback = uniqueSlugs(page.sequenceFallbackSlugs, 'page sequence fallback slugs');
+    if (echoed.length !== requested.length || echoed.some((slug, index) => requested[index] !== slug) || skipped.length || !sameSlugSet(returned, requested)
+      || fallback.some(slug => !returned.includes(slug)) || returned.some(slug => seen.has(slug))) invalidTrackInventory('page membership or skipped canonical manifest');
+    for (const slug of returned) seen.add(slug);
+    for (const slug of fallback) fallbackSlugs.add(slug);
+    tracks.push(...page.tracks!);
+  }
+  const finalInventory = inventoryIdentity(await fetchAdminJson<AdminTracksInventory>(inventoryPath, ADMIN_TRACK_READ_TIMEOUT_MS));
+  if (finalInventory.revision !== initial.revision || finalInventory.slugs.length !== initial.slugs.length
+      || finalInventory.slugs.some((slug, index) => initial.slugs[index] !== slug)) {
+    throw new AdminReadError('invalid-response', 'Track Manager catalog changed during private read. Retry private read; no partial catalog was accepted.');
+  }
+  if (seen.size !== initial.slugs.length) invalidTrackInventory('merged inventory membership');
+  return { ok: true, tracks: restoreTrackOrder(tracks, fallbackSlugs), totals: trackTotals(tracks),
+    legacyTracks: inventory.legacyTracks, albums: inventory.albums, albumTotals: inventory.albumTotals,
+    catalogProjection: inventory.catalogProjection };
 }
 
 export async function getAdminTrack(trackId: string): Promise<AdminTrackResponse> {

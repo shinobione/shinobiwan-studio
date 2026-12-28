@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "check:release": "node scripts/check-release-metadata.mjs",
-    "check:private-read": "node scripts/check-private-read-contract.mjs",
+    "check:private-read": "node scripts/check-private-read-contract.mjs && node scripts/test-studio-track-inventory.mjs",
     "check:phase5": "node scripts/test-phase5-algorithms.mjs",
     "check:phase6": "node scripts/test-phase6-lyrics.mjs",
     "check:c3": "node scripts/test-phase-ux-c3-deep-audio.mjs && node scripts/test-phase-ux-c3-albums-ux.mjs && node scripts/test-phase-ux-c3-track-create-capabilities.mjs && node scripts/test-phase-ux-c3-b-v2e-parity.mjs && node scripts/test-phase-ux-c3-c-premium-feel.mjs && node scripts/test-track-to-market-build45.mjs",
